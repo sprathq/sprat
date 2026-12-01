@@ -76,6 +76,7 @@ defmodule Sprat.CLI do
       ["brief"] -> Sprat.CLI.V4.brief()
       ["mcp"] -> Sprat.CLI.V4.mcp()
       ["install-agent"] -> Sprat.CLI.V4.install_agent()
+      ["uninstall-agent"] -> Sprat.CLI.V4.uninstall_agent()
       ["voice", "setup"] -> Sprat.CLI.Voice.setup()
       ["hook" | rest] -> Sprat.Verify.CLI.main(rest)
       ["attach" | rest] -> attach(rest)
@@ -302,7 +303,8 @@ defmodule Sprat.CLI do
            sprat serve           run the observer/PM as a daemon (the board becomes its client)
            sprat status          one line per project
            sprat brief           today's brief
-           sprat install-agent   start `sprat serve` at login (launchd)
+           sprat install-agent   start `sprat serve` at login (launchd); safe to run again after an upgrade
+           sprat uninstall-agent stop that and remove the agent
            sprat voice setup     talk to the board: install sox and whisper.cpp, fetch the speech model
            sprat mcp             the PM's tool server (used by Sprat itself)
            sprat attach [path] [--yes]   Verify: refuse a session's stop while .sprat/checks fail

@@ -93,6 +93,8 @@ defmodule Sprat.Observer.Model do
               # :cost — %{total_usd}
               # :pr — %{number, url}
               # :compact
+              # :task_notice — %{task_id, tool_use_id, status}: a background
+              #   task (command, agent, monitor) reported back to the thread
               data: %{},
               branch: nil,
               sidechain?: false
@@ -107,6 +109,7 @@ defmodule Sprat.Observer.Model do
             | :cost
             | :pr
             | :compact
+            | :task_notice
     @type t :: %__MODULE__{kind: kind(), line: pos_integer()}
   end
 
@@ -151,8 +154,63 @@ defmodule Sprat.Observer.Model do
               recent_assistant_lines: [],
               # the main thread's newest action, as `Sprat.Engine.Beats` names
               # it: `{at, kind, label}` (edited a file, ran a command, wrote…)
-              last_action: nil
+              last_action: nil,
+              # how many agents the main thread sent (`Agent`/`Task` tool uses),
+              # and the tool-use ids of the last N (100), newest first: an
+              # agent's `meta.json` names the tool use that sent it
+              agents_sent: 0,
+              agent_tool_ids: [],
+              # background tasks the main thread started and has not heard
+              # back from (a `run_in_background` command, an async agent, a
+              # monitor): tool_use id => %{name, task_id, line, at}. A thread
+              # whose turn ended with one open is waiting, not done.
+              background_tasks: %{}
 
+    @type t :: %__MODULE__{}
+  end
+
+  defmodule Subagent do
+    @moduledoc """
+    One background agent a session ran (Claude Code's `Agent` tool), read
+    from its own transcript beside the session's (spec §7, rule A1). `id` is
+    the agent id Claude Code gives it (the transcript's basename without
+    `agent-`).
+    """
+    @enforce_keys [:id, :session_id]
+    defstruct id: nil,
+              session_id: nil,
+              path: nil,
+              # the Agent tool's `description`, from `agent-<id>.meta.json`
+              description: nil,
+              # `agentType`: "general-purpose", "Explore", …
+              type: nil,
+              # true for `requestShape: background` (the parent went on without it)
+              background?: false,
+              # `spawnDepth`: 1 for the session's own agents, 2 for theirs
+              depth: nil,
+              # :working while its transcript ends mid-turn; :waiting when its
+              # turn ended with a background task (a command, an agent, a
+              # monitor) still to report back; :returned once its last record
+              # is assistant prose with nothing pending and nothing open
+              status: :working,
+              open_tasks: 0,
+              returned_at: nil,
+              last_at: nil,
+              # transcript line and first line of its newest prose
+              last_line: nil,
+              last_text: nil,
+              # the tool use (in its parent's transcript) that sent it
+              tool_use_id: nil,
+              # how many agents it sent itself (a controller, not a worker),
+              # and how many of those are still working: a controller that
+              # returned while one works is waiting, not stopped
+              agents_sent: 0,
+              waiting_on: 0,
+              # when the last of its agents returned: a controller's quiet
+              # starts then, not when its own turn ended
+              children_returned_at: nil
+
+    @type status :: :working | :waiting | :returned
     @type t :: %__MODULE__{}
   end
 

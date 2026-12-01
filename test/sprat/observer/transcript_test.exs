@@ -147,7 +147,54 @@ defmodule Sprat.Observer.TranscriptTest do
         message: %{content: "<task-notification>\n<task-id>a</task-id>\n</task-notification>"}
       })
 
-    assert [] = Transcript.parse_line(note, 1)
+    assert [%Event{kind: :task_notice, data: %{task_id: "a", tool_use_id: nil, status: nil}}] =
+             Transcript.parse_line(note, 1)
+  end
+
+  test "a meta user record says nothing, but a task-notification in one is still a :task_notice" do
+    note =
+      "[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n<task-notification>\n<task-id>biwztqis1</task-id>\n" <>
+        "<tool-use-id>toolu_01Q6</tool-use-id>\n<status>completed</status>\n</task-notification>"
+
+    line =
+      JSON.encode!(%{
+        "type" => "user",
+        "isMeta" => true,
+        "message" => %{"role" => "user", "content" => note}
+      })
+
+    assert [
+             %Event{kind: :task_notice, data: %{tool_use_id: "toolu_01Q6"}},
+             %Event{kind: :agent_ok}
+           ] =
+             Transcript.parse_line(line, 8)
+
+    plain = JSON.encode!(%{"type" => "user", "isMeta" => true, "message" => %{"content" => "hi"}})
+    assert [] = Transcript.parse_line(plain, 9)
+  end
+
+  test "a task-notification is a :task_notice naming the tool use it answers" do
+    text =
+      "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.\n\n" <>
+        "<task-notification>\n<task-id>biwztqis1</task-id>\n<tool-use-id>toolu_01Q6</tool-use-id>\n" <>
+        "<output-file>/tmp/tasks/biwztqis1.output</output-file>\n<status>completed</status>\n" <>
+        "<summary>Background command \"Run mix precommit\" completed (exit code 0)</summary>\n" <>
+        "</task-notification>"
+
+    line = JSON.encode!(%{"type" => "user", "message" => %{"role" => "user", "content" => text}})
+
+    assert [
+             %Event{
+               kind: :task_notice,
+               data: %{task_id: "biwztqis1", tool_use_id: "toolu_01Q6", status: "completed"}
+             },
+             # any completed task also says agents run again (see :agent_limit)
+             %Event{kind: :agent_ok},
+             %Event{
+               kind: :user_text,
+               data: %{text: "[SYSTEM NOTIFICATION - NOT USER INPUT]" <> _}
+             }
+           ] = Transcript.parse_line(line, 7)
   end
 
   describe "read_from" do
@@ -229,7 +276,12 @@ defmodule Sprat.Observer.TranscriptTest do
         "message" => %{"role" => "user", "content" => note}
       })
 
-    assert [%{kind: :agent_limit, data: %{limit: limit}}] = Transcript.parse_line(line, 3)
+    assert [
+             %{kind: :task_notice, data: %{task_id: "a1", status: "failed"}},
+             %{kind: :agent_limit, data: %{limit: limit}}
+           ] =
+             Transcript.parse_line(line, 3)
+
     assert limit.kind == :weekly
     assert limit.reset_at == ~U[2026-11-24 17:00:00Z]
     assert limit.text == "You've hit your weekly limit · resets Nov 24 at 5pm (Europe/London)"
@@ -239,7 +291,7 @@ defmodule Sprat.Observer.TranscriptTest do
     ok_line =
       JSON.encode!(%{"type" => "user", "message" => %{"role" => "user", "content" => ok}})
 
-    assert [%{kind: :agent_ok}] = Transcript.parse_line(ok_line, 4)
+    assert [%{kind: :task_notice}, %{kind: :agent_ok}] = Transcript.parse_line(ok_line, 4)
 
     # A later agent that finished clears the older agents' limit.
     st =

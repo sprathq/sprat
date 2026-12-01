@@ -13,7 +13,8 @@ defmodule Sprat.Observer.DetectorTest do
     Project,
     Roadmap,
     Session,
-    SessionState
+    SessionState,
+    Subagent
   }
 
   @now ~U[2026-11-23 14:00:00Z]
@@ -77,7 +78,8 @@ defmodule Sprat.Observer.DetectorTest do
       projects: Keyword.get(opts, :projects, [project()]),
       sessions: Keyword.get(opts, :sessions, [session()]),
       states: Keyword.get(opts, :states, %{@sid => state()}),
-      accounts: Keyword.get(opts, :accounts, [])
+      accounts: Keyword.get(opts, :accounts, []),
+      subagents: Keyword.get(opts, :subagents, %{})
     }
 
     Detector.detect(input, Keyword.get(opts, :settings, %{}))
@@ -436,6 +438,95 @@ defmodule Sprat.Observer.DetectorTest do
       st = state(asks_user?: true, last_assistant_text: "Shall I?", last_assistant_line: 9)
       found = run(sessions: [session(status_since: ago(31))], states: %{@sid => st})
       assert rules(found) == ["W1"]
+    end
+  end
+
+  describe "A1 agent not sent on" do
+    defp controller(attrs \\ []) do
+      struct(
+        %Subagent{
+          id: "a4fd6718f15e9c13d",
+          session_id: @sid,
+          description: "treatwell-t1-t2: build the plan",
+          background?: true,
+          depth: 1,
+          status: :returned,
+          returned_at: ago(15),
+          last_at: ago(15),
+          last_line: 210,
+          last_text: "Task 2 is reviewed and committed.\nNext I will dispatch task 3.",
+          agents_sent: 4
+        },
+        attrs
+      )
+    end
+
+    defp with_agents(agents, opts \\ []) do
+      run(Keyword.merge([subagents: %{@sid => agents}], opts))
+    end
+
+    test "a returned background controller, quiet > 10 min, on a live session" do
+      [f] = with_agents([controller()]) |> only("A1")
+      assert f.kind == :stalled
+      assert f.session_id == @sid
+      assert f.evidence == ["agent:a4fd6718f15e9c13d:210"]
+
+      assert f.summary ==
+               "agent “treatwell-t1-t2: build the plan” has sat 15m since its agents finished and was not sent on"
+
+      assert f.data.agent_id == "a4fd6718f15e9c13d"
+      assert f.data.last_words == "Next I will dispatch task 3."
+      assert f.data.returned_at == ago(15)
+      assert f.data.quiet_since == ago(15)
+    end
+
+    test "its quiet counts from its last agent's return when that came later" do
+      assert with_agents([controller(children_returned_at: ago(4))]) |> only("A1") == []
+
+      [f] = with_agents([controller(children_returned_at: ago(12))]) |> only("A1")
+      assert f.data.quiet_since == ago(12)
+      assert f.summary =~ "has sat 12m"
+    end
+
+    test "one finding per stopped agent; a worker that returned is left alone" do
+      worker = controller(id: "worker1", description: "Review Task 2", agents_sent: 0)
+      other = controller(id: "ctrl2", description: "bib-p4: build the plan", last_line: 300)
+
+      found = with_agents([controller(), worker, other]) |> only("A1")
+      assert Enum.map(found, & &1.data.agent_id) |> Enum.sort() == ["a4fd6718f15e9c13d", "ctrl2"]
+    end
+
+    test "not before the threshold, and the threshold is a setting" do
+      assert with_agents([controller(returned_at: ago(9))]) |> only("A1") == []
+
+      assert [_] =
+               with_agents([controller(returned_at: ago(9))], settings: %{a1_returned: 300})
+               |> only("A1")
+    end
+
+    test "not while the agent works, one of its agents works, or it ran in the foreground" do
+      assert with_agents([controller(status: :working, returned_at: nil)]) |> only("A1") == []
+      assert with_agents([controller(waiting_on: 1)]) |> only("A1") == []
+      assert with_agents([controller(background?: false)]) |> only("A1") == []
+    end
+
+    test "not when the parent asked the owner something, is limited, or has ended" do
+      st = state(asks_user?: true, last_assistant_text: "Shall I?", last_assistant_line: 9)
+      assert with_agents([controller()], states: %{@sid => st}) |> only("A1") == []
+
+      limited = %Account{config_dir: "/home/.claude", limited_until: DateTime.add(@now, 3600)}
+      assert with_agents([controller()], accounts: [limited]) |> only("A1") == []
+
+      ended = session(live?: false, status: :ended)
+      assert with_agents([controller()], sessions: [ended]) |> only("A1") == []
+    end
+
+    test "keyed on the agent's last words: sent on and stopped again is a new finding" do
+      [a] = with_agents([controller()]) |> only("A1")
+      [b] = with_agents([controller(last_line: 260)]) |> only("A1")
+      [a2] = with_agents([controller(returned_at: ago(40))]) |> only("A1")
+      assert a.id != b.id
+      assert a.id == a2.id
     end
   end
 

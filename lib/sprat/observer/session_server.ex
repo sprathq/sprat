@@ -3,7 +3,9 @@ defmodule Sprat.Observer.SessionServer do
   One process per Claude session (spec-v5 §3): follows that session's
   transcript on its own timer (every 2 s while the session lives, every 30 s
   after) and publishes its `Sprat.Observer.Tail` to `Sprat.Observer.Live`
-  (`:tails`). Reading a large transcript for the first time takes seconds;
+  (`:tails`). While the session lives it also follows the session's recent
+  agent transcripts (`Sprat.Observer.Subagents`) and publishes them to
+  `:subagents`. Reading a large transcript for the first time takes seconds;
   here it holds up only this session.
 
   Started and kept current by `Sprat.Observer.Sessions`; registered by
@@ -13,7 +15,7 @@ defmodule Sprat.Observer.SessionServer do
   use GenServer, restart: :transient
   require Logger
 
-  alias Sprat.Observer.{Live, Tail}
+  alias Sprat.Observer.{Live, Subagents, Tail}
 
   @registry Sprat.Observer.SessionRegistry
   @supervisor Sprat.Observer.SessionSupervisor
@@ -59,7 +61,8 @@ defmodule Sprat.Observer.SessionServer do
       path: args[:path],
       live?: args[:live?],
       opts: args[:opts] || [],
-      tail: Live.get(:tails, args[:sid]) || Tail.new(args[:sid])
+      tail: Live.get(:tails, args[:sid]) || Tail.new(args[:sid]),
+      agents: %{}
     }
 
     Sprat.Engine.ProcessMap.beats(Sprat.Engine.Beats.from_events(state.tail.events))
@@ -90,6 +93,7 @@ defmodule Sprat.Observer.SessionServer do
           tail
       end
 
+    agents = follow_agents(state)
     ms = System.monotonic_time(:millisecond) - started
 
     if first? and ms > 1_000 do
@@ -106,12 +110,25 @@ defmodule Sprat.Observer.SessionServer do
         else: Keyword.get(state.opts, :ended_tail_ms, 30_000)
 
     Process.send_after(self(), :read, every)
-    {:noreply, %{state | tail: tail}}
+    {:noreply, %{state | tail: tail, agents: agents}}
   rescue
     e ->
       Logger.error("sprat session #{state.sid}: " <> Exception.message(e))
       Process.send_after(self(), :read, 30_000)
       {:noreply, state}
+  end
+
+  # A live session's agents are read on the same timer; an ended session's
+  # are left alone (its findings end with it).
+  defp follow_agents(%{live?: true} = state) do
+    {agents, tracked} = Subagents.scan(state.path, state.agents, session_id: state.sid)
+    Live.put(:subagents, state.sid, agents)
+    tracked
+  end
+
+  defp follow_agents(state) do
+    if state.agents != %{}, do: Live.put(:subagents, state.sid, [])
+    %{}
   end
 
   # What a read found, for the processes screen.

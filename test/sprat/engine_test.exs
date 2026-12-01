@@ -89,6 +89,124 @@ defmodule Sprat.EngineTest do
     refute_received {:pm, _, _}
   end
 
+  # A session that sent a controller agent which sent agents of its own, heard
+  # one finish, reported, and stopped 15 minutes ago.
+  defp stopped_controller(h, root, opts \\ []) do
+    session(h, @sid, root)
+    t = fn min -> DateTime.add(t0(), min * 60) end
+
+    append(
+      h,
+      @sid,
+      [user(t.(-40), "Run the plan in five streams")] ++
+        sent_agent(t.(-39), "ctrl1", "treatwell-t1-t2: build the plan")
+    )
+
+    agent(
+      h,
+      @sid,
+      "ctrl1",
+      [user(t.(-39), "You are the controller for implementing one plan in a git worktree.")] ++
+        sent_agent(t.(-38), "impl1", "Implement Task 1") ++
+        [
+          say(t.(-38), "Dispatched task 1."),
+          notice(t.(-20), "impl1", "impl1", "Agent \"Implement Task 1\" finished"),
+          bash(t.(-16), "chk", "git -C wt-treatwell log --oneline -1"),
+          result(t.(-16), "chk", "abc123 Task 1", false),
+          say(t.(-15), "Task 1 is reviewed and committed.\nNext I will dispatch task 2.")
+        ],
+      %{"description" => "treatwell-t1-t2: build the plan"}
+    )
+
+    agent(h, @sid, "impl1", [user(t.(-38), "Implement task 1"), say(t.(-21), "Task 1 done.")], %{
+      "description" => "Implement Task 1",
+      "spawnDepth" => 2
+    })
+
+    :ok = Store.set_autonomy(h.store, root, Keyword.get(opts, :autonomy, :act), "owner", t0())
+  end
+
+  test "A1 under act: the parent is nudged to send its stopped controller on, no PM run; resolved once the agent moves" do
+    h = start()
+    root = repo(h, "proj")
+    stopped_controller(h, root)
+
+    tick(h)
+
+    refute_received {:pm, _, _}
+    assert_received {:deliver, @sid, text, {:ok, :cmux}}
+    assert text =~ "[sprat] your agent “treatwell-t1-t2: build the plan” has been sitting"
+    assert text =~ "Its last words: “Next I will dispatch task 2.”"
+    assert text =~ "send it the next step"
+
+    f = finding(h, "A1")
+    assert f.state == :acted
+    assert f.kind == :stalled
+    assert ["agent:ctrl1:" <> _] = f.evidence
+    assert [%{text: ^text, state: "delivered"}] = Store.list_nudges(h.store, finding_id: f.id)
+    assert %Ticket{owner: :sprat} = ticket(h, f.id)
+
+    # The worker that returned is not a finding.
+    assert h
+           |> state()
+           |> Map.get(:findings)
+           |> Map.values()
+           |> Enum.filter(&(&1.rule == "A1"))
+           |> length() == 1
+
+    # The parent sent it on: the agent is working again.
+    agent(h, @sid, "ctrl1", [
+      user(
+        DateTime.add(t0(), 10),
+        "The coordinator sent a message while you were working: dispatch task 2."
+      ),
+      bash(DateTime.add(t0(), 20), "n2", "git status")
+    ])
+
+    advance(h, 31 * 60)
+    tick(h)
+
+    assert Store.get_finding(h.store, f.id).state == :resolved
+    assert [%{outcome: "resolved"}] = Store.list_nudges(h.store, finding_id: f.id)
+    refute ticket(h, f.id)
+    refute_received {:pm, _, _}
+  end
+
+  test "A1 under act: still stopped after the nudge, it lands as yours" do
+    h = start()
+    root = repo(h, "proj")
+    stopped_controller(h, root)
+
+    tick(h)
+    assert_received {:deliver, @sid, _text, {:ok, :cmux}}
+    f = finding(h, "A1")
+
+    advance(h, 31 * 60)
+    tick(h)
+
+    assert finding(h, "A1").state == :escalated
+    assert finding(h, "A1").data[:owner_note] =~ "still not sent on after a nudge"
+    assert [%{outcome: "unresolved"}] = Store.list_nudges(h.store, finding_id: f.id)
+    assert %Ticket{owner: :yours} = ticket(h, f.id)
+    assert_received {:notify, "Sprat · proj", "still not sent on" <> _}
+    refute_received {:pm, _, _}
+  end
+
+  test "A1 under propose: the nudge is proposed for the owner to fire" do
+    h = start()
+    root = repo(h, "proj")
+    stopped_controller(h, root, autonomy: :propose)
+
+    tick(h)
+
+    refute_received {:deliver, _, _, _}
+    refute_received {:pm, _, _}
+    f = finding(h, "A1")
+    assert f.state == :escalated
+    assert f.data[:proposal] =~ "your agent “treatwell-t1-t2: build the plan”"
+    assert %Ticket{owner: :yours, proposal: "[sprat] your agent" <> _} = ticket(h, f.id)
+  end
+
   test "L1 under propose (a new project's default): proposed, then fired by the owner" do
     {h, _root} = looping()
     pm(h, ok(unblock()))

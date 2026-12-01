@@ -45,7 +45,7 @@ sprat                 # the Pass: a board of every project, what needs you, what
 sprat serve           # the observer/PM as a daemon; boards connect over its socket and get every change pushed
 sprat status          # one line per project: roadmap position, last progress, live sessions
 sprat brief           # today's brief, one lowercase line per project
-sprat install-agent   # start `sprat serve` at login (writes a launchd agent; prints how to remove it)
+sprat install-agent   # start `sprat serve` at login (writes and loads a launchd agent; `sprat uninstall-agent` removes it)
 sprat voice setup     # talk to the board: installs sox and whisper.cpp and fetches the model, asking first
 sprat attach [path]   # opt-in Verify: Sprat runs the project's checks when an agent tries to stop
 sprat detach [path]   # remove that Stop hook
@@ -182,7 +182,9 @@ machine and costs nothing. Sprat sends nothing to sprat.dev.
 curl -fsSL https://sprat.dev/install.sh | sh     # update: the installer replaces the version in place
 brew upgrade sprat                               # or with Homebrew
 
-launchctl unload -w ~/Library/LaunchAgents/dev.sprat.serve.plist; rm -f ~/Library/LaunchAgents/dev.sprat.serve.plist
+sprat install-agent                              # after an update: reload the launchd agent on the new version
+
+sprat uninstall-agent                            # if you ran install-agent: stop and remove the launchd agent
 rm -rf ~/.local/lib/sprat ~/.local/bin/sprat     # the installer's files (your data stays in <data>)
 brew uninstall sprat                             # or with Homebrew
 ```

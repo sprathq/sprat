@@ -21,6 +21,7 @@ defmodule Sprat.Observer.Detector do
   | P2 | `:stalled` | session ended with a dirty tree or its branch-bound item unfinished, no newer PAUSE.md |
   | P3 | `:stalled` | last assistant text claims done while the bound item is unticked or the last test failed |
   | P4 | `:stalled` | idle > `p4_idle`, last turn not a question, bound item not done |
+  | A1 | `:stalled` | a background agent that ran agents of its own returned > `a1_returned` ago with none of them still working, and was not sent on, while its session lives |
 
   ## Conventions
 
@@ -41,7 +42,7 @@ defmodule Sprat.Observer.Detector do
     `"transcript:<sid>:<line>"` for session rules, `"roadmap:<item id>"` for P1.
   """
 
-  alias Sprat.Observer.Model.{Account, Finding, Item, Project, Session, SessionState}
+  alias Sprat.Observer.Model.{Account, Finding, Item, Project, Session, SessionState, Subagent}
 
   @minute 60
   @hour 3600
@@ -64,6 +65,7 @@ defmodule Sprat.Observer.Detector do
       l3_busy: 45 * @minute,
       p1_no_progress: 48 * @hour,
       p4_idle: 30 * @minute,
+      a1_returned: 10 * @minute,
       q1_stale_after: 24 * @hour
     }
   end
@@ -73,7 +75,9 @@ defmodule Sprat.Observer.Detector do
           projects: [Project.t()],
           states: %{String.t() => SessionState.t()},
           sessions: [Session.t()],
-          accounts: [Account.t()]
+          accounts: [Account.t()],
+          # optional: each session's recent agents (`Sprat.Observer.Subagents`)
+          subagents: %{String.t() => [Subagent.t()]}
         }
 
   @doc "Runs every rule over `input`. Findings are sorted by id."
@@ -85,6 +89,7 @@ defmodule Sprat.Observer.Detector do
     sessions = Map.get(input, :sessions, [])
     states = Map.get(input, :states, %{})
     accounts = Map.get(input, :accounts, [])
+    subagents = Map.get(input, :subagents, %{})
 
     projects_by_root =
       projects |> Enum.reject(& &1.archived?) |> Map.new(&{&1.root, &1})
@@ -101,7 +106,8 @@ defmodule Sprat.Observer.Detector do
       projects: projects_by_root,
       sessions: sessions,
       accounts: accounts,
-      limited_dirs: limited_dirs
+      limited_dirs: limited_dirs,
+      subagents: subagents
     }
 
     session_findings =
@@ -139,7 +145,7 @@ defmodule Sprat.Observer.Detector do
         l3(session, state, project, ctx),
         p3(session, state, item),
         p4(session, state, item, ctx)
-      ]
+      ] ++ a1(session, state, ctx)
     else
       [q1(session, state, ctx), p2(session, state, project, item, ctx)]
     end
@@ -426,6 +432,50 @@ defmodule Sprat.Observer.Detector do
       )
     else
       _ -> nil
+    end
+  end
+
+  # A controller that stopped: a background agent that sent agents of its
+  # own, none of which still works, whose turn ended a while ago, and that
+  # nobody has sent on since. One that returned while a child works is
+  # waiting (the child's completion wakes it — once: an agent that ended a
+  # turn waiting on background work of its own is reported then, and not
+  # again when it finishes, which is how controllers get stuck). Its quiet
+  # is counted from the later of its own return and its last child's, so a
+  # notice that does come has time to arrive. Its parent cannot tell a
+  # stream that finished from one that stalled — a worker that returns is
+  # simply done, so plain agents are left alone. The finding goes to the
+  # parent (an agent has no terminal to nudge), which can judge the agent's
+  # last words; it is keyed on them, so a stream resumed and stopped again
+  # is a new finding.
+  defp a1(session, state, ctx) do
+    with false <- state.asks_user? == true,
+         false <- limited?(session, ctx) do
+      for %Subagent{status: :returned, background?: true, returned_at: %DateTime{}} = a <-
+            Map.get(ctx.subagents, session.session_id, []),
+          a.agents_sent > 0,
+          a.waiting_on == 0,
+          at = latest([a.returned_at, a.children_returned_at]),
+          DateTime.diff(ctx.now, at) > ctx.s.a1_returned do
+        mins = div(DateTime.diff(ctx.now, at), 60)
+        name = a.description || a.id
+        words = a.last_text && last_line(a.last_text)
+
+        finding(session, "A1", :stalled, "#{a.id}:#{a.last_line}",
+          summary:
+            "agent “#{name}” has sat #{mins}m since its agents finished and was not sent on",
+          evidence: ["agent:#{a.id}:#{a.last_line || 0}"],
+          data: %{
+            agent_id: a.id,
+            agent: name,
+            returned_at: a.returned_at,
+            quiet_since: at,
+            last_words: words
+          }
+        )
+      end
+    else
+      _ -> []
     end
   end
 

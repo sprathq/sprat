@@ -291,6 +291,7 @@ references (transcript file + line, commit sha, file path + mtime). Thresholds l
 | **P2** | left mid-step | a session ended with uncommitted changes or an unfinished plan step, and no `PAUSE.md` newer than its last activity | stalled |
 | **P3** | claimed done, not done | last assistant turn says done/complete/finished, but the bound item is unticked or the last test run failed | stalled |
 | **P4** | idle with work left | session `idle` > 30 min, its last turn is a summary not a question, its bound item is not done | stalled |
+| **A1** | agent not sent on | a background agent of a live session that ran agents of its own has returned (its transcript ends in prose, nothing pending) > 10 min ago, none of its agents still works, and nothing has been sent to it since; the parent is nudged to send it the next step or ignore it | stalled |
 
 ### 7.1 Usage limits
 

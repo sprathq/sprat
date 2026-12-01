@@ -216,7 +216,19 @@ defmodule Sprat.Observer.Transcript do
     end
   end
 
-  defp record("user", %{"isMeta" => true}, _), do: []
+  # A meta record is the harness's, not the owner's: nothing was said. But
+  # Claude Code hands task-notifications over as meta user records, and a
+  # notice still means a background task reported back.
+  defp record("user", %{"isMeta" => true} = r, n) do
+    r
+    |> get_in(["message", "content"])
+    |> blocks()
+    |> Enum.flat_map(fn
+      %{"type" => "text", "text" => t} -> task_notices(t, r, n)
+      _ -> []
+    end)
+  end
+
   defp record("user", %{"isCompactSummary" => true}, _), do: []
 
   defp record("user", %{"message" => %{"content" => content}} = r, n) do
@@ -224,7 +236,7 @@ defmodule Sprat.Observer.Transcript do
     |> blocks()
     |> Enum.flat_map(fn
       %{"type" => "text", "text" => t} ->
-        agent_limits(t, r, n) ++
+        task_notices(t, r, n) ++
           case clean_user_text(t) do
             nil -> []
             text -> [event(:user_text, r, n, %{text: text})]
@@ -305,31 +317,53 @@ defmodule Sprat.Observer.Transcript do
 
   defp record(_, _, _), do: []
 
-  # A background agent that died on a usage limit only says so in the
-  # task-notification Claude Code hands the main thread:
+  # Every background task (a `run_in_background` command, an async agent, a
+  # monitor) reports back through a task-notification Claude Code hands the
+  # thread as user text:
+  #   <task-notification><task-id>…</task-id><tool-use-id>…</tool-use-id>
+  #   <status>completed</status><summary>…</summary></task-notification>
+  # Each gives a :task_notice (the thread is no longer waiting on that tool
+  # use). A background agent that died on a usage limit only says so here:
   #   <status>failed</status> <summary>Agent "…" failed: … You've hit your
   #   weekly limit · resets Nov 24 at 5pm (Europe/London) …</summary>
-  defp agent_limits(text, r, n) when is_binary(text) do
+  defp task_notices(text, r, n) when is_binary(text) do
     if String.contains?(text, "<task-notification>") do
       at = timestamp(r) || DateTime.utc_now()
 
       ~r/<task-notification>(.*?)<\/task-notification>/s
       |> Regex.scan(text, capture: :all_but_first)
       |> Enum.flat_map(fn [body] ->
-        with false <- completed_agent?(body),
-             true <- String.contains?(body, "<status>failed</status>"),
-             true <- UsageLimit.limit_text?(body),
-             {:ok, l} <- UsageLimit.parse(body, at) do
-          [event(:agent_limit, r, n, %{limit: %{l | text: limit_sentence(l.text)}})]
-        else
-          # An agent that finished means agents run again: an older agents'
-          # limit no longer holds.
-          true -> [event(:agent_ok, r, n, %{})]
-          _ -> []
-        end
+        notice =
+          event(:task_notice, r, n, %{
+            task_id: tag(body, "task-id"),
+            tool_use_id: tag(body, "tool-use-id"),
+            status: tag(body, "status")
+          })
+
+        limit =
+          with false <- completed_agent?(body),
+               true <- String.contains?(body, "<status>failed</status>"),
+               true <- UsageLimit.limit_text?(body),
+               {:ok, l} <- UsageLimit.parse(body, at) do
+            [event(:agent_limit, r, n, %{limit: %{l | text: limit_sentence(l.text)}})]
+          else
+            # An agent that finished means agents run again: an older agents'
+            # limit no longer holds.
+            true -> [event(:agent_ok, r, n, %{})]
+            _ -> []
+          end
+
+        [notice | limit]
       end)
     else
       []
+    end
+  end
+
+  defp tag(body, name) do
+    case Regex.run(~r/<#{name}>(.*?)<\/#{name}>/s, body, capture: :all_but_first) do
+      [v] -> v |> String.trim() |> then(&if(&1 == "", do: nil, else: &1))
+      _ -> nil
     end
   end
 

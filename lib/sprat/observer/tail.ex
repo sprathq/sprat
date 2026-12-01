@@ -15,13 +15,32 @@ defmodule Sprat.Observer.Tail do
   @tail_bytes 2_000_000
   @events_kept 120
 
-  defstruct [:session_id, :path, :offset, :line, :state, :last_event_at, events: []]
+  defstruct [
+    :session_id,
+    :path,
+    :offset,
+    :line,
+    :state,
+    :last_event_at,
+    events: [],
+    as_main?: false
+  ]
 
   @type t :: %__MODULE__{}
 
-  @doc "A fresh tail for `session_id`; reading starts on the first `advance/2`."
-  def new(session_id),
-    do: %__MODULE__{session_id: session_id, state: %SState{session_id: session_id}}
+  @doc """
+  A fresh tail for `session_id`; reading starts on the first `advance/2`.
+
+  `as_main?: true` reads every record as the main thread's: an agent's own
+  transcript marks all of its records `isSidechain`, and followed on its own
+  (`Sprat.Observer.Subagents`) the agent is the main thread.
+  """
+  def new(session_id, opts \\ []),
+    do: %__MODULE__{
+      session_id: session_id,
+      state: %SState{session_id: session_id},
+      as_main?: Keyword.get(opts, :as_main?, false)
+    }
 
   @doc """
   Reads what was added to `path` since the last call. `{:changed, tail}`
@@ -42,6 +61,7 @@ defmodule Sprat.Observer.Tail do
           if t.offset, do: :unchanged, else: {:changed, %{t | offset: offset, line: line}}
         else
           {events, new_offset, new_line} = Transcript.read_from(path, offset, line)
+          events = if t.as_main?, do: Enum.map(events, &%{&1 | sidechain?: false}), else: events
           folded = SessionState.fold(t.state, events)
 
           {:changed,

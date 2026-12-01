@@ -7,6 +7,7 @@ defmodule Sprat.CLI.V4 do
 
   alias Sprat.Engine
   alias Sprat.Engine.Runtime
+  alias Sprat.Launchd
 
   @doc "Opens the board: a client of `sprat serve` when it runs, else with its own engine."
   def board do
@@ -73,7 +74,23 @@ defmodule Sprat.CLI.V4 do
 
   def mcp, do: Sprat.PM.MCPServer.main()
 
-  def install_agent do
+  @doc """
+  Writes the launchd plist and loads it, replacing any job launchd already
+  holds, then reports what launchd runs. Loading used to be left to the
+  user as `launchctl load -w`, which fails with an opaque I/O error on
+  every second run (an upgrade, a re-install) because the label is already
+  loaded; see `Sprat.Launchd`.
+  """
+  def install_agent(run \\ &Launchd.sh/1) do
+    unless Launchd.supported?() do
+      IO.puts(
+        :stderr,
+        "sprat install-agent is macOS only (launchd). On Linux, run `sprat serve` under your user service manager."
+      )
+
+      exit({:shutdown, 1})
+    end
+
     # Prefer the stable `sprat` on PATH (~/.local/bin/sprat from the
     # installer, $(brew --prefix)/bin/sprat from Homebrew): the release
     # directory itself changes with every upgrade.
@@ -89,7 +106,40 @@ defmodule Sprat.CLI.V4 do
     IO.puts("Writing #{path}:\n\n#{plist}")
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, plist)
-    IO.puts("Load it now with:  launchctl load -w #{path}")
-    IO.puts("Remove it with:    launchctl unload -w #{path} && rm #{path}")
+
+    case Launchd.load(path, bin, run) do
+      {:ok, st} ->
+        IO.puts("Loaded #{Launchd.label()}: #{describe(st)}")
+        if warning = Launchd.program_warning(st.program || bin), do: IO.puts(warning)
+        IO.puts("Log: #{Path.join(Runtime.dir(), "serve.log")}")
+        IO.puts("Remove it with: sprat uninstall-agent")
+
+      {:error, message} ->
+        IO.puts(:stderr, "sprat install-agent: #{message}")
+        exit({:shutdown, 1})
+    end
+  end
+
+  @doc "Unloads the launchd agent (if loaded) and deletes its plist."
+  def uninstall_agent(run \\ &Launchd.sh/1) do
+    path = Runtime.launchd_path()
+    :ok = Launchd.unload(run)
+
+    case File.rm(path) do
+      :ok ->
+        IO.puts("Removed #{Launchd.label()} and #{path}.")
+
+      {:error, :enoent} ->
+        IO.puts("#{Launchd.label()} was not installed (no #{path}).")
+
+      {:error, reason} ->
+        IO.puts(:stderr, "could not remove #{path}: #{:file.format_error(reason)}")
+    end
+  end
+
+  defp describe(%{state: state, pid: pid, program: program}) do
+    [state, pid && "pid #{pid}", program]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(", ")
   end
 end

@@ -13,12 +13,13 @@ defmodule Sprat.Observer.Live do
     * `:cmux` — `:latest` => `{surfaces, status}`
     * `:sessions` — `:sessions` => sid => session; `:pids` => live pids
     * `:tails` — sid => `Sprat.Observer.Tail`
+    * `:subagents` — sid => `[Sprat.Observer.Model.Subagent]`, the session's recent agents
     * `:roadmaps` — root => roadmap cache entry
   """
 
   use GenServer
 
-  @tables [:accounts, :cmux, :sessions, :tails, :roadmaps]
+  @tables [:accounts, :cmux, :sessions, :tails, :subagents, :roadmaps]
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 

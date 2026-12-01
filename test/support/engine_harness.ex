@@ -161,6 +161,69 @@ defmodule Sprat.EngineHarness do
     File.write!(Path.join(dir, sid <> ".jsonl"), lines, [:append])
   end
 
+  @doc """
+  Appends records to one of a session's agent transcripts
+  (`<sid>/subagents/agent-<id>.jsonl` beside the session's) and writes its
+  meta file. Records are marked `isSidechain`, as Claude Code writes them.
+  """
+  def agent(h, sid, agent_id, records, meta \\ %{}) do
+    dir = Path.join([h.cfg, "projects", "-tmp-project", sid, "subagents"])
+    File.mkdir_p!(dir)
+
+    lines =
+      Enum.map_join(records, "", fn r ->
+        JSON.encode!(Map.merge(r, %{"isSidechain" => true, "agentId" => agent_id})) <> "\n"
+      end)
+
+    File.write!(Path.join(dir, "agent-#{agent_id}.jsonl"), lines, [:append])
+
+    File.write!(
+      Path.join(dir, "agent-#{agent_id}.meta.json"),
+      JSON.encode!(
+        Map.merge(
+          %{
+            "agentType" => "general-purpose",
+            "description" => "controller " <> agent_id,
+            "requestShape" => "background",
+            "spawnDepth" => 1,
+            "toolUseId" => agent_id
+          },
+          meta
+        )
+      )
+    )
+  end
+
+  @doc "The task-notification Claude Code hands a thread when a background task of its reports back."
+  def notice(at, tool_use_id, task_id, summary) do
+    text =
+      "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n" <>
+        "<task-notification>\n<task-id>#{task_id}</task-id>\n<tool-use-id>#{tool_use_id}</tool-use-id>\n" <>
+        "<status>completed</status>\n<summary>#{summary}</summary>\n</task-notification>"
+
+    rec("user", at, %{"isMeta" => true, "message" => %{"role" => "user", "content" => text}})
+  end
+
+  @doc "An `Agent` tool use (a background agent sent) and the result Claude Code returns at once."
+  def sent_agent(at, id, description) do
+    [
+      rec("assistant", at, %{
+        "message" => %{
+          "role" => "assistant",
+          "content" => [
+            %{
+              "type" => "tool_use",
+              "id" => id,
+              "name" => "Agent",
+              "input" => %{"description" => description, "prompt" => "..."}
+            }
+          ]
+        }
+      }),
+      result(at, id, "Async agent launched successfully. agentId: " <> id, false)
+    ]
+  end
+
   # -- transcript records (Claude Code's shapes, `golden.jsonl`) -----------------------
 
   defp rec(type, at, extra) do

@@ -29,6 +29,7 @@ defmodule Sprat.Engine do
     RoadmapCache,
     SessionScan,
     Store,
+    Subagents,
     Surfaces,
     Tail,
     Transcript,
@@ -86,6 +87,9 @@ defmodule Sprat.Engine do
       states: %{},
       events: %{},
       tails: %{},
+      # sid => the session's recent agents, and (inline mode) their tails
+      subagents: %{},
+      agent_tracks: %{},
       projects: %{},
       roadmaps: %{},
       resolve_cache: %{},
@@ -304,6 +308,8 @@ defmodule Sprat.Engine do
         state = %{state | sessions: sessions}
 
         Enum.reduce(Map.keys(sessions), state, fn sid, st ->
+          st = %{st | subagents: Map.put(st.subagents, sid, Live.get(:subagents, sid, []))}
+
           case Live.get(:tails, sid) do
             %Tail{} = tail -> apply_tail(st, sid, tail)
             nil -> st
@@ -330,14 +336,40 @@ defmodule Sprat.Engine do
   # Inline mode: each session's transcript is followed here (spec-v5: in the
   # daemon a SessionServer per session does this on its own timer).
   defp tail_transcripts(state) do
+    now = now(state)
+
     Enum.reduce(state.sessions, state, fn {sid, s}, st ->
       tail = Map.get(st.tails, sid) || Tail.new(sid)
 
-      case Tail.advance(tail, s.transcript_path) do
-        :unchanged -> st
-        {:changed, tail} -> apply_tail(st, sid, tail)
-      end
+      st =
+        case Tail.advance(tail, s.transcript_path) do
+          :unchanged -> st
+          {:changed, tail} -> apply_tail(st, sid, tail)
+        end
+
+      follow_agents(st, sid, s, now)
     end)
+  end
+
+  # Inline mode: a live session's recent agents are followed here too.
+  defp follow_agents(state, sid, %Session{live?: true, transcript_path: path}, now)
+       when is_binary(path) do
+    {agents, tracked} =
+      Subagents.scan(path, Map.get(state.agent_tracks, sid, %{}), session_id: sid, now: now)
+
+    %{
+      state
+      | subagents: Map.put(state.subagents, sid, agents),
+        agent_tracks: Map.put(state.agent_tracks, sid, tracked)
+    }
+  end
+
+  defp follow_agents(state, sid, _session, _now) do
+    %{
+      state
+      | subagents: Map.delete(state.subagents, sid),
+        agent_tracks: Map.delete(state.agent_tracks, sid)
+    }
   end
 
   @doc false
@@ -507,7 +539,8 @@ defmodule Sprat.Engine do
       projects: Map.values(projects),
       states: state.states,
       sessions: Map.values(state.sessions),
-      accounts: Map.values(state.accounts)
+      accounts: Map.values(state.accounts),
+      subagents: state.subagents
     }
 
     found = Detector.detect(input)
@@ -583,12 +616,43 @@ defmodule Sprat.Engine do
       f.rule in ["W2", "W3"] ->
         escalate(state, f, "#{f.summary}", now)
 
+      f.rule == "A1" ->
+        send_on(state, f, now)
+
       true ->
         %{state | pm_queue: state.pm_queue ++ [f.id]}
     end
   end
 
   defp route_new(state, _f, _now), do: state
+
+  # A1 needs no investigation: the rule already knows which agent stopped
+  # and what it last said. The parent session gets a nudge naming it, and
+  # judges whether its stream is done; the usual policy gate applies, so
+  # `propose` projects see a proposal and `watch` ones a note.
+  defp send_on(state, %Finding{} = f, now) do
+    name = f.data[:agent] || f.data[:agent_id] || "an agent"
+    words = f.data[:last_words]
+
+    quote =
+      if is_binary(words) and words != "",
+        do: " Its last words: “" <> String.slice(words, 0, 160) <> "”.",
+        else: ""
+
+    d = %Decision{
+      action: :unblock,
+      obstacle: f.summary,
+      message:
+        "your agent “#{name}” has been sitting since its own agents finished and has not " <>
+          "been sent on (an agent that paused for background work is reported once, " <>
+          "not again when it finishes).#{quote} If its stream has work left, send it " <>
+          "the next step; if it is done, ignore this.",
+      confidence: :high,
+      evidence_used: f.evidence
+    }
+
+    act(state, f, d, nil, now)
+  end
 
   # -- usage-limit scheduler (§7.1) ---------------------------------------------------
 
@@ -1529,6 +1593,14 @@ defmodule Sprat.Engine do
             # Still limited after the resume: the scheduler handles the next
             # reset; a usage limit never goes to the PM.
             st
+
+          f.rule == "A1" ->
+            # The parent was told and the agent still sits there: the owner
+            # decides, not a PM run.
+            if nid = f.data[:nudge_id],
+              do: Store.update_nudge(st.store, nid, %{outcome: "unresolved", outcome_at: now})
+
+            escalate(st, f, "still not sent on after a nudge: " <> (f.summary || f.rule), now)
 
           Store.count_pm_runs(st.store, fid) >= 3 ->
             if nid = f.data[:nudge_id],

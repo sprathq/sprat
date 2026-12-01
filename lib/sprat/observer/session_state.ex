@@ -16,6 +16,8 @@ defmodule Sprat.Observer.SessionState do
   @max_edits 100
   @max_api_errors 20
   @edit_tools ~w(Edit Write MultiEdit NotebookEdit)
+  @agent_tools ~w(Agent Task)
+  @max_agent_ids 100
 
   @test_re ~r/(?:^|[\s;&|(])(?:mix\s+test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|pytest|python3?\s+-m\s+pytest|flutter\s+test|xcodebuild\b[^;&|]*\btest\b|cargo\s+test|go\s+test|(?:bundle\s+exec\s+)?rspec|jest|vitest)(?=$|[\s:;&|)])/
 
@@ -86,12 +88,31 @@ defmodule Sprat.Observer.SessionState do
     }
   end
 
+  # The thread stopped a task itself: it will not hear back from it.
+  defp apply_event(%Event{kind: :tool_use, sidechain?: false, data: %{name: "TaskStop"}} = e, s) do
+    input = e.data[:input] || %{}
+    task_id = input["task_id"] || input["shell_id"]
+    s = %{s | pending_tool_uses: Map.put(s.pending_tool_uses, e.data[:id], e)}
+    %{s | background_tasks: close_task(s.background_tasks, %{task_id: task_id})}
+  end
+
   defp apply_event(%Event{kind: :tool_use} = e, s) do
     s = %{s | pending_tool_uses: Map.put(s.pending_tool_uses, e.data[:id], e)}
 
-    if e.sidechain?,
-      do: s,
-      else: %{s | usage_limit: nil, asks_user?: false, pending_question: nil}
+    if e.sidechain? do
+      s
+    else
+      s =
+        if e.data[:name] in @agent_tools,
+          do: %{
+            s
+            | agents_sent: s.agents_sent + 1,
+              agent_tool_ids: Enum.take([e.data[:id] | s.agent_tool_ids], @max_agent_ids)
+          },
+          else: s
+
+      %{s | usage_limit: nil, asks_user?: false, pending_question: nil}
+    end
   end
 
   defp apply_event(%Event{kind: :tool_result} = e, s) do
@@ -126,9 +147,14 @@ defmodule Sprat.Observer.SessionState do
         else: s
 
     s
+    |> track_background(use, name, input, is_error, text, e)
     |> track_edit(name, input, is_error, e)
     |> track_test(command, is_error)
     |> track_commit(command, is_error, e)
+  end
+
+  defp apply_event(%Event{kind: :task_notice, sidechain?: false} = e, s) do
+    %{s | background_tasks: close_task(s.background_tasks, e.data)}
   end
 
   defp apply_event(%Event{kind: :api_error} = e, s) do
@@ -180,6 +206,63 @@ defmodule Sprat.Observer.SessionState do
   defp apply_event(%Event{kind: :title} = e, s), do: %{s | title: e.data[:title]}
   defp apply_event(%Event{kind: :cost} = e, s), do: %{s | cost_usd: e.data[:total_usd]}
   defp apply_event(_e, s), do: s
+
+  # A tool result that only says the work went to the background: the main
+  # thread will hear back in a task-notification, and until then it is
+  # waiting even when its turn ends.
+  defp track_background(s, use, name, input, false, text, %Event{sidechain?: false})
+       when not is_nil(use) do
+    task_id =
+      cond do
+        name == "Bash" and input["run_in_background"] == true ->
+          captured(~r/running in background with ID:\s*([^\s.]+)/, text) || :none
+
+        name in @agent_tools and String.contains?(text, "Async agent launched") ->
+          captured(~r/agentId:\s*(\S+)/, text) || :none
+
+        name == "Monitor" ->
+          :none
+
+        true ->
+          nil
+      end
+
+    if task_id do
+      task = %{
+        name: name,
+        task_id: if(task_id == :none, do: nil, else: task_id),
+        line: use.line,
+        at: use.at
+      }
+
+      %{s | background_tasks: Map.put(s.background_tasks, use.data[:id], task)}
+    else
+      s
+    end
+  end
+
+  defp track_background(s, _use, _name, _input, _is_error, _text, _e), do: s
+
+  defp captured(re, text) do
+    case Regex.run(re, text || "", capture: :all_but_first) do
+      [v] -> v
+      _ -> nil
+    end
+  end
+
+  # Closed by the tool use it named, else by its task id (an agent's is its
+  # agent id; a command's the id its result gave).
+  defp close_task(tasks, %{tool_use_id: tu} = data) when is_binary(tu) and tu != "" do
+    if Map.has_key?(tasks, tu),
+      do: Map.delete(tasks, tu),
+      else: close_task(tasks, Map.delete(data, :tool_use_id))
+  end
+
+  defp close_task(tasks, %{task_id: tid}) when is_binary(tid) and tid != "" do
+    tasks |> Enum.reject(fn {_, t} -> t.task_id == tid end) |> Map.new()
+  end
+
+  defp close_task(tasks, _), do: tasks
 
   # A pending AskUserQuestion always means the session is asking.
   defp apply_pending_question(s) do

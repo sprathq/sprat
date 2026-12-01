@@ -27,7 +27,7 @@ defmodule Sprat.Engine.Quiet do
   alias Sprat.Observer.Model.{Account, Item, Project, Session, SessionState}
 
   @owner_quiet_s 2 * 60
-  @looking ~w(L1 L2 L3 P3 P4)
+  @looking ~w(L1 L2 L3 P3 P4 A1)
 
   @type reason ::
           {:limit, DateTime.t() | nil}

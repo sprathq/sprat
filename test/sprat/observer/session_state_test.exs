@@ -55,6 +55,68 @@ defmodule Sprat.Observer.SessionStateTest do
     end
   end
 
+  test "background tasks stay open until their task notice; agents sent are counted" do
+    notice = fn n, tu, tid ->
+      ev(:task_notice, n, %{task_id: tid, tool_use_id: tu, status: "completed"})
+    end
+
+    s =
+      Fold.fold([
+        bash(1, "b1", "mix precommit")
+        |> put_in([Access.key(:data), :input, "run_in_background"], true),
+        result(
+          2,
+          "b1",
+          false,
+          "Command running in background with ID: biwztqis1. Output is being written to: /tmp/x"
+        ),
+        use(3, "a1", "Agent", %{"description" => "Implement Task 1", "prompt" => "..."}),
+        result(
+          4,
+          "a1",
+          false,
+          "Async agent launched successfully. agentId: af889b215564734c9 (internal ID)"
+        ),
+        use(5, "m1", "Monitor", %{"command" => "tail -f x", "description" => "errors"}),
+        result(6, "m1", false, "Monitor started"),
+        bash(7, "fg", "ls"),
+        result(8, "fg", false, "a b c"),
+        say(9, "Waiting for the three of them.")
+      ])
+
+    assert %{
+             "b1" => %{name: "Bash", task_id: "biwztqis1", line: 1},
+             "a1" => %{name: "Agent", task_id: "af889b215564734c9"},
+             "m1" => %{name: "Monitor", task_id: nil}
+           } = s.background_tasks
+
+    assert s.agents_sent == 1
+    assert s.agent_tool_ids == ["a1"]
+
+    # Closed by tool-use id, or by task id when the notice names no tool use.
+    s = Fold.fold(s, [notice.(10, "x", "af889b215564734c9"), notice.(11, "m1", nil)])
+    assert Map.keys(s.background_tasks) == ["b1"]
+
+    # Stopping a task by its id closes it too.
+    s =
+      Fold.fold(s, [
+        use(12, "s1", "TaskStop", %{"task_id" => "biwztqis1"}),
+        result(13, "s1", false, "stopped")
+      ])
+
+    assert s.background_tasks == %{}
+
+    # A failed launch opens nothing; a sidechain's tasks are not the main thread's.
+    s =
+      Fold.fold([
+        bash(1, "x", "mix test")
+        |> put_in([Access.key(:data), :input, "run_in_background"], true),
+        result(2, "x", true, "boom")
+      ])
+
+    assert s.background_tasks == %{}
+  end
+
   test "pending tool uses are removed by their result" do
     s = Fold.fold([bash(1, "a", "ls"), bash(2, "b", "pwd"), result(3, "a", false)])
     assert Map.keys(s.pending_tool_uses) == ["b"]
