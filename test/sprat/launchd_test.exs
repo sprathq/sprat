@@ -320,4 +320,37 @@ defmodule Sprat.LaunchdTest do
       assert Launchd.program_warning("/opt/homebrew/bin/sprat") == nil
     end
   end
+
+  describe "program/3: which sprat the agent runs" do
+    @root "/opt/homebrew/Cellar/sprat/0.4.9/libexec"
+    @path "#{@root}/erts-16/bin:#{@root}/bin:/opt/homebrew/bin:/usr/bin"
+
+    test "the first sprat on PATH outside the release root, not the release's own copy" do
+      exists = &(&1 in ["#{@root}/bin/sprat", "/opt/homebrew/bin/sprat"])
+      assert Launchd.program(@path, @root, exists) == "/opt/homebrew/bin/sprat"
+    end
+
+    test "the installer's link wins over Homebrew's when it comes first" do
+      path = "/Users/me/.local/bin:" <> @path
+
+      exists =
+        &(&1 in ["#{@root}/bin/sprat", "/Users/me/.local/bin/sprat", "/opt/homebrew/bin/sprat"])
+
+      assert Launchd.program(path, @root, exists) == "/Users/me/.local/bin/sprat"
+    end
+
+    test "with nothing else on PATH, the release's own bin/sprat (and a warning)" do
+      exists = &(&1 == "#{@root}/bin/sprat")
+      assert Launchd.program(@path, @root, exists) == "#{@root}/bin/sprat"
+      assert Launchd.program_warning("#{@root}/bin/sprat") =~ "versioned release directory"
+    end
+
+    test "outside a release: whatever is on PATH, else bare sprat" do
+      assert Launchd.program("/usr/local/bin:/usr/bin", nil, &(&1 == "/usr/local/bin/sprat")) ==
+               "/usr/local/bin/sprat"
+
+      assert Launchd.program("/usr/bin", nil, fn _ -> false end) == "sprat"
+      assert Launchd.program(nil, nil, fn _ -> false end) == "sprat"
+    end
+  end
 end

@@ -91,15 +91,9 @@ defmodule Sprat.CLI.V4 do
       exit({:shutdown, 1})
     end
 
-    # Prefer the stable `sprat` on PATH (~/.local/bin/sprat from the
-    # installer, $(brew --prefix)/bin/sprat from Homebrew): the release
-    # directory itself changes with every upgrade.
-    bin =
-      case {System.find_executable("sprat"), System.get_env("RELEASE_ROOT")} do
-        {path, _} when is_binary(path) -> path
-        {nil, rel} when is_binary(rel) -> Path.join([rel, "bin", "sprat"])
-        _ -> "sprat"
-      end
+    # The stable `sprat` on PATH, not the release's own copy (which the
+    # release's start script puts first): see `Sprat.Launchd.program/3`.
+    bin = Launchd.program(System.get_env("PATH"), System.get_env("RELEASE_ROOT"))
 
     path = Runtime.launchd_path()
     plist = Runtime.launchd_plist(bin)

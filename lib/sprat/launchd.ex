@@ -164,10 +164,44 @@ defmodule Sprat.Launchd do
   @doc "A hint when the plist points into a build or release directory that upgrades replace."
   @spec program_warning(Path.t()) :: String.t() | nil
   def program_warning(program) do
-    if String.contains?(program, ["/_build/", "/rel/sprat_rt/", "/versions/"]) do
+    if String.contains?(program, [
+         "/_build/",
+         "/rel/sprat_rt/",
+         "/versions/",
+         "/Cellar/",
+         "/libexec/"
+       ]) do
       "note: #{program} lives in a build or versioned release directory, which the next " <>
         "upgrade replaces. Put `sprat` on your PATH and run `sprat install-agent` again so " <>
         "launchd follows the stable link."
+    end
+  end
+
+  @doc """
+  The `sprat` launchd should run: the first `sprat` on `path_env` that is
+  not inside the running release (`release_root`), so the agent follows
+  the stable link (`~/.local/bin/sprat` from the installer,
+  `$(brew --prefix)/bin/sprat` from Homebrew) rather than the versioned
+  directory an upgrade replaces. The release's own start script puts its
+  `bin` first on PATH, which is why `System.find_executable/1` alone
+  always answered with the versioned copy. With nothing else on PATH, the
+  release's own `bin/sprat`; outside a release, bare `"sprat"`.
+
+  `executable?` is injectable for tests.
+  """
+  @spec program(String.t() | nil, String.t() | nil, (String.t() -> boolean())) :: String.t()
+  def program(path_env, release_root, executable? \\ &executable?/1) do
+    root = release_root && Path.expand(release_root)
+
+    (path_env || "")
+    |> String.split(":", trim: true)
+    |> Enum.map(&Path.join(&1, "sprat"))
+    |> Enum.reject(&(root && String.starts_with?(Path.expand(&1), root <> "/")))
+    |> Enum.find(executable?)
+    |> case do
+      path when is_binary(path) -> path
+      nil when is_binary(root) -> Path.join([root, "bin", "sprat"])
+      nil -> "sprat"
     end
   end
 
